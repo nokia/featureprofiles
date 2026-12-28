@@ -17,6 +17,7 @@ import (
 	"github.com/openconfig/featureprofiles/internal/fptest"
 	acctzlib "github.com/openconfig/featureprofiles/internal/security/acctz"
 	gnmipb "github.com/openconfig/gnmi/proto/gnmi"
+	gnmiextpb "github.com/openconfig/gnmi/proto/gnmi_ext"
 	acctzpb "github.com/openconfig/gnsi/acctz"
 	"github.com/openconfig/ondatra"
 	"github.com/openconfig/ondatra/gnmi"
@@ -26,6 +27,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -45,6 +47,7 @@ const (
 	tacacsServer          = "192.0.2.100"
 	tacacsKey             = "testkey"
 	authAttempts          = 3
+	rollbackDuration      = 60 * time.Second
 	ocUserRole            = oc.AaaTypes_SYSTEM_DEFINED_ROLES_SYSTEM_ROLE_ADMIN
 	alternateUserRole     = "netadmin"
 	authnRecordPairWindow = 5 * time.Second
@@ -129,7 +132,7 @@ func TestAccountingAuthnErrorMultiTransaction(t *testing.T) {
 	if useNativeAAA {
 		ensureNativeTacacsConfigured(t, dut)
 	} else {
-		configureTacacsAAAWithLocalFallback(t, batch)
+		configureTacacsServerGroup(t, batch)
 	}
 	batch.Set(t, dut)
 	acctzlib.SetupUserPassword(t, dut, acctzlib.SuccessUsername, successPassword)
@@ -137,6 +140,9 @@ func TestAccountingAuthnErrorMultiTransaction(t *testing.T) {
 	// Record T0 BEFORE failures.
 	t0 := time.Now().Add(-t0Offset)
 	t.Logf("T0 = %v", t0)
+	if !useNativeAAA {
+		setTacacsOnly(t, dut)
+	}
 	var attempts []connRecord
 	// Generate authentication attempts while TACACS backend is unavailable.
 	for i := 0; i < authAttempts; i++ {
@@ -146,6 +152,10 @@ func TestAccountingAuthnErrorMultiTransaction(t *testing.T) {
 			t.Fatalf("dial attempt %d failed", i+1)
 		}
 		attempts = append(attempts, rec)
+	}
+	if !useNativeAAA {
+		t.Logf("Waiting %v for authentication rollback before RecordSubscribe", rollbackDuration)
+		time.Sleep(rollbackDuration)
 	}
 	// Valid gNSI connection for RecordSubscribe
 	username, password := dutRPCCredentials(dut)
@@ -219,10 +229,33 @@ func TestAccountingAuthnErrorMultiTransaction(t *testing.T) {
 
 }
 
-// configureTacacsAAAWithLocalFallback queues TACACS+ AAA configuration.
-// When isTacacs is true, the function adds TACACS+ server-group configuration with local authentication fallback.
-// When isTacacs is false, the function removes the TACACS+ server-group configuration from the batch to simulate TACACS backend unavailability.
-func configureTacacsAAAWithLocalFallback(t *testing.T, batch *gnmi.SetBatch) {
+// aaaCommitClient adds a timed, deliberately unconfirmed commit to the authentication-method Set.
+type aaaCommitClient struct{ gnmipb.GNMIClient }
+
+func (c aaaCommitClient) Set(ctx context.Context, req *gnmipb.SetRequest, opts ...grpc.CallOption) (*gnmipb.SetResponse, error) {
+	commit := &gnmiextpb.Commit{
+		Id: "acctz-authen-error-multi",
+		Action: &gnmiextpb.Commit_Commit{Commit: &gnmiextpb.CommitRequest{
+			RollbackDuration: durationpb.New(rollbackDuration),
+		}},
+	}
+	req.Extension = append(req.Extension, &gnmiextpb.Extension{Ext: &gnmiextpb.Extension_Commit{Commit: commit}})
+	return c.GNMIClient.Set(ctx, req, opts...)
+}
+
+func setTacacsOnly(t *testing.T, dut *ondatra.DUTDevice) {
+	t.Helper()
+	client := aaaCommitClient{dut.RawAPIs().GNMI(t)}
+	path := gnmi.OC().System().Aaa().Authentication().AuthenticationMethod().Config()
+	gnmi.Replace(t, dut.GNMIOpts().WithClient(client), path,
+		[]oc.System_Aaa_Authentication_AuthenticationMethod_Union{oc.AaaTypes_AAA_METHOD_TYPE_TACACS_ALL})
+	// If an attempt aborts, let the DUT roll back before test-user cleanup.
+	rollbackAt := time.Now().Add(rollbackDuration)
+	t.Cleanup(func() { time.Sleep(time.Until(rollbackAt)) })
+}
+
+// configureTacacsServerGroup queues the server group without changing the authentication order.
+func configureTacacsServerGroup(t *testing.T, batch *gnmi.SetBatch) {
 	t.Helper()
 	// ============================================================
 	// CONFIGURE TACACS
@@ -241,23 +274,8 @@ func configureTacacsAAAWithLocalFallback(t *testing.T, batch *gnmi.SetBatch) {
 	tac := srv.GetOrCreateTacacs()
 	tac.SecretKey = ygot.String(tacacsKey)
 	tac.Port = ygot.Uint16(49)
-	// ------------------------------------------------------------
-	// Authentication
-	// CLI:
-	// aaa authentication login default group tacacs+ local
-	// ------------------------------------------------------------
-	auth := aaa.GetOrCreateAuthentication()
-	auth.SetAuthenticationMethod(
-		[]oc.System_Aaa_Authentication_AuthenticationMethod_Union{
-			oc.AaaTypes_AAA_METHOD_TYPE_TACACS_ALL,
-			oc.AaaTypes_AAA_METHOD_TYPE_LOCAL,
-		},
-	)
-	// ------------------------------------------------------------
-	// Push config
-	// ------------------------------------------------------------
 	gnmi.BatchUpdate(batch, gnmi.OC().System().Aaa().ServerGroup("TACACS").Config(), sg)
-	t.Log("Configured TACACS AAA with local fallback")
+	t.Log("Queued TACACS+ server group")
 }
 
 // tacacsServerPresent accepts either CLI output or the OpenConfig server address.

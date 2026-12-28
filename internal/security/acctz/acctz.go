@@ -193,12 +193,12 @@ func nokiaCreateTestGrpcServer(t *testing.T) *gnmipb.SetRequest {
 }
 
 func nokiaFailCliRole(t *testing.T) *gnmipb.SetRequest {
-	failRoleData, err := json.Marshal([]any{
-		map[string]any{
-			"services": []string{"cli"},
-			"cli": map[string][]string{
-				"deny-command-list": {failCliCommand},
-			},
+	failRoleData, err := json.Marshal(map[string]any{
+		"rolename": failRoleName,
+		"services": []string{"cli"},
+		"cli": map[string]any{
+			"load-bash-plugin":  true,
+			"deny-command-list": []string{failCliCommand},
 		},
 	})
 	if err != nil {
@@ -434,7 +434,7 @@ func SetupUsers(t *testing.T, dut *ondatra.DUTDevice, configureFailCliRole bool)
 				t.Fatalf("Unexpected error creating test grpc server: %v", err)
 			}
 			metadataReq := &gnmipb.SetRequest{
-				Prefix: &gnmipb.Path{Origin: "srl_nokia"},
+				Prefix: &gnmipb.Path{Origin: "native"},
 				Update: nokiaGrpcMetadataAuth(t),
 			}
 			if _, err := gnmiClient.Set(context.Background(), metadataReq); err != nil {
@@ -1801,7 +1801,7 @@ func SendPrivEscalation(t *testing.T, dut *ondatra.DUTDevice, staticBinding bool
 		t.Fatalf("Failed sending privilege escalation command, error: %s", err)
 	}
 
-	time.Sleep(2 * time.Second)
+	time.Sleep(5 * time.Second)
 
 	_, err = w.Write([]byte("wrongpassword\n"))
 	if err != nil {
